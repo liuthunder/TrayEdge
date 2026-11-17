@@ -1,7 +1,9 @@
 #include <windows.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <gdiplus.h>
 
+#include <algorithm>
 #include <string>
 
 namespace {
@@ -29,6 +31,7 @@ constexpr UINT kMenuInPrivateCommand = 2003;
 constexpr int kDesignIconSize = 16;
 
 UINT gTaskbarCreatedMessage = 0;
+ULONG_PTR gGdiplusToken = 0;
 HICON gTrayIcon = nullptr;
 bool gLaunchAtStartupEnabled = false;
 DWORD gLastOpenTick = 0;
@@ -237,111 +240,34 @@ void OpenEdge(HWND windowHandle, bool inPrivate) {
     }
 }
 
-int ScaleIconCoordinate(int value, int iconSize) {
-    return MulDiv(value, iconSize, kDesignIconSize);
-}
-
-// 在彩色位图上画 Edge 风格图形：蓝绿圆盘 + 白色小写 e。
-void DrawEdgeGlyph(HDC deviceContext, int iconSize) {
-    LOGFONTW fontDescription{};
-    fontDescription.lfHeight = -ScaleIconCoordinate(11, iconSize);
-    fontDescription.lfWeight = FW_BOLD;
-    fontDescription.lfQuality = ANTIALIASED_QUALITY;
-    lstrcpynW(fontDescription.lfFaceName, L"Segoe UI", LF_FACESIZE);
-
-    HFONT glyphFont = CreateFontIndirectW(&fontDescription);
-    HGDIOBJ previousFont = glyphFont != nullptr ? SelectObject(deviceContext, glyphFont) : nullptr;
-
-    SetBkMode(deviceContext, TRANSPARENT);
-    SetTextColor(deviceContext, RGB(255, 255, 255));
-
-    RECT glyphBounds{0, 0, iconSize, iconSize};
-    // 文字基线略偏，垂直居中在这里用 DT_VCENTER 即可，再做 1px 微调视觉上更居中。
-    OffsetRect(&glyphBounds, 0, ScaleIconCoordinate(0, iconSize) + (iconSize >= 24 ? 1 : 0));
-    DrawTextW(deviceContext, L"e", -1, &glyphBounds, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-    if (previousFont != nullptr) {
-        SelectObject(deviceContext, previousFont);
-    }
-    if (glyphFont != nullptr) {
-        DeleteObject(glyphFont);
-    }
-}
-
+// 用 32 位 ARGB 位图绘制托盘图标：背景完全透明，蓝色小写 e 尽量放大铺满画布。
 HICON CreateTrayIcon() {
-    int iconSize = GetSystemMetrics(SM_CXSMICON);
-    if (iconSize < kDesignIconSize) {
-        iconSize = kDesignIconSize;
-    }
+    const int iconSize = std::max(GetSystemMetrics(SM_CXSMICON), kDesignIconSize);
+    const Gdiplus::REAL size = static_cast<Gdiplus::REAL>(iconSize);
 
-    HDC screenDc = GetDC(nullptr);
-    if (screenDc == nullptr) {
-        return nullptr;
-    }
+    Gdiplus::Bitmap bitmap(iconSize, iconSize, PixelFormat32bppARGB);
+    Gdiplus::Graphics graphics(&bitmap);
+    graphics.Clear(Gdiplus::Color(0, 0, 0, 0));
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
 
-    HDC colorDc = CreateCompatibleDC(screenDc);
-    HDC maskDc = CreateCompatibleDC(screenDc);
-    HBITMAP colorBitmap = CreateCompatibleBitmap(screenDc, iconSize, iconSize);
-    HBITMAP maskBitmap = CreateBitmap(iconSize, iconSize, 1, 1, nullptr);
-    if (colorDc == nullptr || maskDc == nullptr || colorBitmap == nullptr || maskBitmap == nullptr) {
-        if (colorBitmap != nullptr) {
-            DeleteObject(colorBitmap);
-        }
-        if (maskBitmap != nullptr) {
-            DeleteObject(maskBitmap);
-        }
-        if (colorDc != nullptr) {
-            DeleteDC(colorDc);
-        }
-        if (maskDc != nullptr) {
-            DeleteDC(maskDc);
-        }
-        ReleaseDC(nullptr, screenDc);
-        return nullptr;
-    }
+    // 字母转成路径后按实际墨迹边界缩放居中，不留底板，只保留蓝色的 e。
+    Gdiplus::FontFamily fontFamily(L"Segoe UI");
+    Gdiplus::GraphicsPath glyphPath;
+    glyphPath.AddString(L"e", 1, &fontFamily, Gdiplus::FontStyleBold, size * 1.4f,
+                        Gdiplus::PointF(0.0f, 0.0f), nullptr);
+    Gdiplus::RectF glyphBounds;
+    glyphPath.GetBounds(&glyphBounds);
+    const Gdiplus::REAL scale = size * 0.92f / std::max(glyphBounds.Width, glyphBounds.Height);
+    const Gdiplus::REAL tx = size / 2.0f - (glyphBounds.X + glyphBounds.Width / 2.0f) * scale;
+    const Gdiplus::REAL ty = size / 2.0f - (glyphBounds.Y + glyphBounds.Height / 2.0f) * scale;
+    Gdiplus::Matrix transform(scale, 0.0f, 0.0f, scale, tx, ty);
+    glyphPath.Transform(&transform);
 
-    HGDIOBJ previousColorBitmap = SelectObject(colorDc, colorBitmap);
-    HGDIOBJ previousMaskBitmap = SelectObject(maskDc, maskBitmap);
+    Gdiplus::SolidBrush glyphBrush(Gdiplus::Color(255, 0, 120, 212));
+    graphics.FillPath(&glyphBrush, &glyphPath);
 
-    RECT iconBounds{0, 0, iconSize, iconSize};
-    FillRect(colorDc, &iconBounds, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
-    PatBlt(maskDc, 0, 0, iconSize, iconSize, WHITENESS);
-
-    // 底板：Edge 主色蓝绿圆盘。
-    HBRUSH discBrush = CreateSolidBrush(RGB(0, 120, 212));
-    HPEN discPen = CreatePen(PS_SOLID, 1, RGB(0, 90, 170));
-    HGDIOBJ previousDiscBrush = SelectObject(colorDc, discBrush);
-    HGDIOBJ previousDiscPen = SelectObject(colorDc, discPen);
-    Ellipse(colorDc, 0, 0, iconSize, iconSize);
-    SelectObject(colorDc, previousDiscBrush);
-    SelectObject(colorDc, previousDiscPen);
-    DeleteObject(discBrush);
-    DeleteObject(discPen);
-
-    // 白色小写 e 是图标主体，颜色位图画完后再单独处理掩码圆盘。
-    DrawEdgeGlyph(colorDc, iconSize);
-
-    // 掩码：黑色圆盘表示不透明区域，白色表示透明。
-    HBRUSH maskBrush = CreateSolidBrush(RGB(0, 0, 0));
-    HGDIOBJ previousMaskBrush = SelectObject(maskDc, maskBrush);
-    Ellipse(maskDc, 0, 0, iconSize, iconSize);
-    SelectObject(maskDc, previousMaskBrush);
-    DeleteObject(maskBrush);
-
-    ICONINFO iconInfo{};
-    iconInfo.fIcon = TRUE;
-    iconInfo.hbmColor = colorBitmap;
-    iconInfo.hbmMask = maskBitmap;
-    HICON iconHandle = CreateIconIndirect(&iconInfo);
-
-    SelectObject(colorDc, previousColorBitmap);
-    SelectObject(maskDc, previousMaskBitmap);
-    DeleteObject(colorBitmap);
-    DeleteObject(maskBitmap);
-    DeleteDC(colorDc);
-    DeleteDC(maskDc);
-    ReleaseDC(nullptr, screenDc);
-
+    HICON iconHandle = nullptr;
+    bitmap.GetHICON(&iconHandle);
     return iconHandle;
 }
 
@@ -519,6 +445,8 @@ int WINAPI wWinMain(HINSTANCE instanceHandle, HINSTANCE, PWSTR, int) {
     }
 
     const HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    Gdiplus::GdiplusStartupInput gdiplusStartupInput;
+    GdiplusStartup(&gGdiplusToken, &gdiplusStartupInput, nullptr);
     gTaskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
 
     WNDCLASSEXW windowClass{};
@@ -529,6 +457,7 @@ int WINAPI wWinMain(HINSTANCE instanceHandle, HINSTANCE, PWSTR, int) {
     windowClass.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
 
     if (RegisterClassExW(&windowClass) == 0) {
+        Gdiplus::GdiplusShutdown(gGdiplusToken);
         if (SUCCEEDED(comResult)) {
             CoUninitialize();
         }
@@ -551,6 +480,7 @@ int WINAPI wWinMain(HINSTANCE instanceHandle, HINSTANCE, PWSTR, int) {
         nullptr);
 
     if (windowHandle == nullptr) {
+        Gdiplus::GdiplusShutdown(gGdiplusToken);
         if (SUCCEEDED(comResult)) {
             CoUninitialize();
         }
@@ -564,6 +494,7 @@ int WINAPI wWinMain(HINSTANCE instanceHandle, HINSTANCE, PWSTR, int) {
         DispatchMessageW(&message);
     }
 
+    Gdiplus::GdiplusShutdown(gGdiplusToken);
     if (SUCCEEDED(comResult)) {
         CoUninitialize();
     }

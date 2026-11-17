@@ -27,6 +27,7 @@ target_link_libraries(TrayEdge PRIVATE
     ole32
     uuid
     advapi32
+    gdiplus
 )
 
 add_custom_command(TARGET TrayEdge POST_BUILD

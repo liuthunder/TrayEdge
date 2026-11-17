@@ -2,3 +2,4 @@ build/
 .vs/
 *.user
 *.suo
+.workbuddy/tmp/
